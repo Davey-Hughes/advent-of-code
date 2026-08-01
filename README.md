@@ -34,7 +34,7 @@ just run ~/path/to/inputs
 An optional year can be provided, and if a year is provided, an optional day can be provided as well:
 ```bash
 just run ~/path/to/inputs/ 2019
-just run ~/path/to/inputs/ 2019 5
+just run ~/path/to/inputs/ 2019 05
 ```
 
 ## Intcode Interpreter Debug Screen

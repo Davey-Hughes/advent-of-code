@@ -1,0 +1,164 @@
+name: test
+
+# push and workflow_dispatch only.
+#
+# Do NOT add pull_request_target: it exposes this repo's secrets to pull request
+# code, and this repo is public. Plain pull_request is safe (Forgejo withholds
+# secrets from fork PRs) but would fail on forks, so it is omitted too.
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: docker
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        year: ["2019", "2023", "2024", "2025"]
+    env:
+      # Absolute, and shared across every crate in the year. `just run` pushd's into
+      # each crate dir, so a relative value would give all ~25 of them a private
+      # target dir and shared dependencies would compile once per crate.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.cargo-target
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out solutions
+        uses: actions/checkout@v4
+
+      - name: Restore cargo cache
+        id: cache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup
+            ${{ github.workspace }}/.cargo-target
+          # v2: run 2 saved under the unsuffixed key before the run-id fix landed,
+          # and it was cancelled mid-job, so that entry may hold a near-empty cache.
+          # Entries are immutable and an exact key hit skips restore-keys, so the
+          # only way past it is a key that no longer matches.
+          key: v2-cargo-${{ matrix.year }}-${{ hashFiles(format('{0}/**/Cargo.lock', matrix.year)) }}
+          restore-keys: |
+            v2-cargo-${{ matrix.year }}-
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain stable --profile minimal
+            # $GITHUB_PATH only takes effect in later steps, not this one, so
+            # export it here too or the rustup calls below can't find rustup.
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          # Unconditional: a pre-existing rustup may default to a stale
+          # toolchain. Several crates are edition 2024 (Rust 1.85+), which
+          # fails with a confusing "feature 'edition2024' is required" error
+          # on an old default instead of an obvious toolchain problem.
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install just
+        shell: bash
+        env:
+          # Blanked deliberately. Forgejo injects a Forgejo-scoped GITHUB_TOKEN
+          # into every job, and just's install.sh forwards any GITHUB_TOKEN as
+          # "Authorization: Bearer ..." to api.github.com, which rejects it with
+          # 401 and fails the step. Reproduced locally: a bogus token gives the
+          # identical `curl: (22) ... error: 401`; empty or unset installs fine.
+          GITHUB_TOKEN: ""
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl --proto '=https' --tlsv1.2 -sSf https://just.systems/install.sh \
+            | bash -s -- --to "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Report toolchain versions
+        run: |
+          rustup --version
+          cargo --version
+          just --version
+
+      - name: Write the inputs credentials
+        env:
+          INPUTS_TOKEN: ${{ secrets.INPUTS_TOKEN }}
+        run: |
+          # HTTPS rather than SSH. git.daveynet.xyz resolves to Cloudflare
+          # proxy addresses, which forward HTTP/HTTPS but not port 22 —
+          # developer machines reach SSH through `cloudflared access ssh`,
+          # which runners do not have. HTTPS on 443 is what Cloudflare
+          # actually proxies, so it works from any runner on any network.
+          #
+          # Written to a credential file under $RUNNER_TEMP rather than
+          # embedded in the clone URL, so the token never appears in a
+          # command line visible to `ps`, and never lands in the cloned
+          # repo's .git/config. Mode 600 is set before the token is written.
+          # The teardown step at the end of this job deletes it.
+          if [ -z "$INPUTS_TOKEN" ]; then
+            echo "INPUTS_TOKEN secret is unset or empty." >&2
+            echo "Create a read:repository token and add it as INPUTS_TOKEN" >&2
+            echo "under this repo's Actions secrets." >&2
+            exit 1
+          fi
+          install -m 600 /dev/null "$RUNNER_TEMP/git-credentials"
+          printf 'https://davey:%s@forge.daveynet.xyz\n' "$INPUTS_TOKEN" \
+            > "$RUNNER_TEMP/git-credentials"
+
+      - name: Clone puzzle inputs
+        run: |
+          # -c keeps the helper spec out of the persistent config: the clone's
+          # own .git/config does not inherit it, so .inputs carries no
+          # credential of its own.
+          # `credential.helper=` (empty) clears the inherited list first, so a
+          # credential configured on the runner itself cannot silently satisfy
+          # this clone and mask a broken INPUTS_TOKEN.
+          git -c credential.helper= \
+            -c "credential.helper=store --file=$RUNNER_TEMP/git-credentials" \
+            clone --depth 1 \
+            https://forge.daveynet.xyz/davey/advent-of-code-inputs.git .inputs
+
+      - name: Run justfile exit-code regression tests
+        # Inputs and toolchain are already in place, and this doesn't depend on
+        # which year's matrix leg runs it — gate to one leg so it runs once per
+        # push instead of once per year.
+        if: matrix.year == '2025'
+        run: tests/justfile-exit-code.sh .inputs
+
+      - name: Verify solutions against real inputs
+        run: just run .inputs ${{ matrix.year }}
+
+      - name: Save cargo cache
+        # Always, not success(): a timed-out cold build must still save what it
+        # built, or the next run starts cold again and can time out the same
+        # way with no green run to escape through.
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup
+            ${{ github.workspace }}/.cargo-target
+          # Primary key, not whatever cache-restore matched (which may be a
+          # restore-keys fallback), plus the run id.
+          #
+          # The run id is load-bearing. Cache entries are immutable: a key that
+          # already exists cannot be overwritten. Without the suffix, the first
+          # job to die before `just run` — a clone failure, a bad key — would
+          # save a near-empty entry under this year's real key, and every later
+          # run would score an exact hit on it, build cold, and have its own
+          # save rejected. Permanently, until a Cargo.lock in that year changed.
+          # With the suffix every run writes a fresh entry and the restore-keys
+          # prefix above picks up the newest, so a bad entry is superseded on
+          # the next run instead of outliving the branch.
+          key: ${{ steps.cache-restore.outputs.cache-primary-key }}-${{ github.run_id }}
+
+      - name: Remove inputs credentials and cloned inputs
+        if: always()
+        run: |
+          rm -rf "${RUNNER_TEMP:?}/git-credentials"
+          rm -rf "${GITHUB_WORKSPACE:?}/.inputs"
