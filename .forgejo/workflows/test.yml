@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        year: ["2019", "2023", "2024", "2025"]
+        year: ["2019", "2023", "2024", "2025", "2026"]
     env:
       # Absolute, and shared across every crate in the year. `just run` pushd's into
       # each crate dir, so a relative value would give all ~25 of them a private
